@@ -1,0 +1,159 @@
+Multi-Framework Blog Post Generator — Run Guide
+================================================
+
+PREREQUISITES
+-------------
+- Python 3.11+  (see: uv python find)
+- API keys for Anthropic, DeepSeek, and Tavily
+
+
+STEP 1 — Configure API keys
+----------------------------
+Edit config.py and replace the placeholder values:
+
+    ANTHROPIC_API_KEY = "sk-ant-..."
+    DEEPSEEK_API_KEY  = "..."
+    TAVILY_API_KEY    = "tvly-..."
+    OTEL_EXPORTER_OTLP_ENDPOINT = "http://localhost:4318/v1/traces"
+
+Never commit config.py — it is listed in .gitignore.
+
+
+STEP 2 — Create and activate a virtual environment
+---------------------------------------------------
+From the project root (/home/adi/projects/multi_framework):
+
+    uv venv
+    source .venv/bin/activate        # Windows: .venv\Scripts\activate
+
+
+STEP 3 — Install dependencies
+------------------------------
+    uv pip install \
+      langchain langchain-anthropic langchain-community \
+      tavily-python \
+      crewai \
+      openinference-instrumentation-langchain \
+      openinference-instrumentation-crewai \
+      opentelemetry-sdk \
+      opentelemetry-exporter-otlp-proto-http \
+      opentelemetry-instrumentation-fastapi \
+      opentelemetry-propagators-b3 \
+      fastapi uvicorn httpx \
+      protobuf
+
+
+STEP 4 — Start the services (4 terminals, all in the project root)
+------------------------------------------------------------------
+Open four terminal windows/tabs. In each one, activate the venv first:
+
+    source .venv/bin/activate
+
+Terminal 1 — OTel collector server:
+    python otel_server.py
+    # Wait for: [otel_server] listening on 0.0.0.0:4318 (HTTP / OTLP)
+
+Terminal 2 — Research agent (LangChain + Claude):
+    python app_research.py
+    # Wait for: INFO: Uvicorn running on http://0.0.0.0:8001
+
+Terminal 3 — Writer agent (CrewAI + GPT-4o):
+    python app_writer.py
+    # Wait for: INFO: Uvicorn running on http://0.0.0.0:8002
+
+Terminal 4 — Orchestrator:
+    python main.py
+
+The orchestrator calls Agent 1 (research), then Agent 2 (writing), prints
+the blog post to stdout, and exits. All OTel spans are sent to Terminal 1
+and written to otel.log.
+
+
+STEP 5 — Read the trace log
+----------------------------
+After main.py finishes, wait ~10 seconds for the BatchSpanProcessor to
+flush, then run:
+
+    python read_traces.py
+
+This groups all spans by trace_id and prints a clean summary. All spans
+should share the same trace_id, confirming cross-process trace propagation
+is working.
+
+You can also inspect the raw log directly:
+
+    cat otel.log
+
+
+EXPECTED OUTPUT (Terminal 1 while running)
+------------------------------------------
+[otel_server] listening on 0.0.0.0:4318 (HTTP / OTLP)
+
+[TRACE]
+  service  = orchestrator
+  scope    = orchestrator
+  span     = blog-pipeline
+  trace_id = a1b2c3d4...
+  parent   = root
+  duration = 47823.12 ms
+  attrs    = {'pipeline.topic': 'The future of remote work in 2026'}
+
+[TRACE]
+  service  = research-service
+  span     = agent1.research
+  trace_id = a1b2c3d4...       <-- same trace_id as above
+  parent   = <orchestrator span_id>
+  duration = 28541.44 ms
+
+[TRACE]
+  service  = writer-service
+  span     = agent2.writing
+  trace_id = a1b2c3d4...       <-- same trace_id
+  parent   = <orchestrator span_id>
+  duration = 19282.05 ms
+
+
+TROUBLESHOOTING
+---------------
+Connection refused on port 4318
+    otel_server.py is not running. Check Terminal 1.
+
+Connection refused on port 8001 or 8002
+    The agent service is not running. Check Terminal 2 or 3.
+
+otel.log is empty after the run
+    BatchSpanProcessor flushes on a timer. Wait 10 seconds after main.py
+    finishes, then check. To force an immediate flush, add this at the end
+    of main() in main.py:
+        provider = trace.get_tracer_provider()
+        provider.force_flush()
+
+All spans have different trace_ids
+    propagate.inject() must be called inside an active span context.
+    In main.py, _carrier() is already called inside the
+    start_as_current_span block — verify it has not been moved outside.
+
+ModuleNotFoundError
+    Re-run the uv pip install command from Step 3 with the venv active.
+
+Port already in use
+    lsof -i :4318    # find the process using the port
+    kill -9 <PID>
+    (replace 4318 with 8001 or 8002 as needed)
+
+Agent 1 hits max_iterations
+    In app_research.py, raise max_iterations from 6 to 10 in AgentExecutor.
+
+
+PROJECT STRUCTURE
+-----------------
+multi_framework/
+├── config.py           # API keys — never commit
+├── .gitignore
+├── otel_server.py      # Custom HTTP OTel collector (port 4318)
+├── telemetry.py        # Shared OTel setup used by all services
+├── app_research.py     # Agent 1 — LangChain + Claude Sonnet (port 8001)
+├── app_writer.py       # Agent 2 — CrewAI + GPT-4o (port 8002)
+├── main.py             # Orchestrator — runs the full pipeline
+├── read_traces.py      # Utility to pretty-print otel.log
+└── run_guide.txt       # This file

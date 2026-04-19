@@ -1,0 +1,6 @@
+.env
+config.py
+.venv/
+__pycache__/
+*.pyc
+otel.log
